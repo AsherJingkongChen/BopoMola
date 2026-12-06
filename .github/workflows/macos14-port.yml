@@ -9,7 +9,7 @@ name: macOS 14 port build
 # workflow_dispatch only works when this file is on the fork's default branch; the push trigger is the usual way in.
 on:
   push:
-    branches: [macos14-port]
+    branches: [macos14-port, macos14-strong-blas-probe]
   workflow_dispatch:
 
 concurrency:
