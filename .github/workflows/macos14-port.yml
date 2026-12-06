@@ -1,0 +1,121 @@
+name: macOS 14 port build
+
+# Fork-only. Builds the development bundle (善解（開發版）.app, com.nyanako.inputmethod.shanjie.dev) with the build floor at
+# macOS 14, to be tried on a macOS 14 Mac. Not a release: ad-hoc signed, not notarized, and a local build never starts the
+# updater (Info.plist ShanjieUpdateBuild=local, scripts/build-app.sh), so it never reads the production feed. Upstream's own
+# appcast also marks every item sparkle:minimumSystemVersion 26.0.
+#
+# Xcode 27 needs macOS 26.6 or later, so the Mac that runs this build cannot build it; the runner does.
+# workflow_dispatch only works when this file is on the fork's default branch; the push trigger is the usual way in.
+on:
+  push:
+    branches: [macos14-port]
+  workflow_dispatch:
+
+concurrency:
+  group: macos14-port-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  bundle:
+    # The image upstream's ci.yml and release.yml use (Xcode 27 on macOS 27, arm64). The standard size is free on a public
+    # repository; xcode-27-xlarge is billed even there, so it is not used.
+    runs-on: xcode-27
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          # The tags: build-app.sh takes the version from the newest v* tag (0.0.0 without one).
+          fetch-depth: 0
+
+      # Fails in seconds, before the build, if a setting still says 26.0.
+      - name: Check the macOS 14 floor in the build settings
+        shell: bash
+        run: |
+          set -euo pipefail
+          bad=0
+          grep -qF 'platforms: [.macOS("14.0")]' macos/Package.swift \
+            || { echo '::error file=macos/Package.swift::platforms is not [.macOS("14.0")]'; bad=1; }
+          n=$(grep -cF '<key>LSMinimumSystemVersion</key><string>14.0</string>' scripts/build-app.sh || true)
+          [ "$n" -eq 2 ] || { echo "::error file=scripts/build-app.sh::expected 2 LSMinimumSystemVersion 14.0 (app and helper), found $n"; bad=1; }
+          grep -qF -- '--minimum-deployment-target 14.0' scripts/compile-app-icon.sh \
+            || { echo '::error file=scripts/compile-app-icon.sh::the actool deployment target is not 14.0'; bad=1; }
+          exit "$bad"
+
+      # The toolchain upstream pins (CONTRIBUTING.md; the golden files were made with it).
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # master
+        with:
+          toolchain: 1.97.1
+
+      # The models are release assets of Nanako0129/BopoMola and a fork has no releases, so the shared script is pointed at
+      # upstream; it checks every file against data/*.sha256.
+      - name: Fetch the models from upstream's releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: GITHUB_REPOSITORY=Nanako0129/BopoMola scripts/fetch-models.sh
+
+      - name: Toolchain versions
+        run: |
+          sw_vers
+          xcodebuild -version
+          echo "macOS SDK $(xcrun --sdk macosx --show-sdk-version)"
+          swift --version
+          rustc --version
+
+      # The default BUNDLE_ID is the development ID: 善解（開發版）.app, no migration list, the updater off.
+      - name: Build the development bundle
+        run: make bundle
+
+      - name: Check what was built
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP="build/善解（開發版）.app"
+          pb() { /usr/libexec/PlistBuddy -c "Print :$1" "$2"; }
+          [ "$(pb CFBundleIdentifier "$APP/Contents/Info.plist")" = com.nyanako.inputmethod.shanjie.dev ]
+          [ "$(pb ShanjieUpdateBuild "$APP/Contents/Info.plist")" = local ]
+          [ "$(pb LSMinimumSystemVersion "$APP/Contents/Info.plist")" = 14.0 ]
+          [ "$(pb LSMinimumSystemVersion "$APP/Contents/Helpers/善解更新.app/Contents/Info.plist")" = 14.0 ]
+          for bin in "$APP/Contents/MacOS/shanjie" "$APP/Contents/Helpers/善解更新.app/Contents/MacOS/shanjie-updater"; do
+            minos=$(vtool -show-build "$bin" | awk '$1 == "minos" { print $2 }')
+            echo "$(basename "$bin"): minos $minos, archs $(lipo -archs "$bin")"
+            [ "$minos" = 14.0 ] || { echo "::error::$(basename "$bin") has minos $minos, not 14.0"; exit 1; }
+          done
+          codesign --verify --strict --deep "$APP"
+
+      # The engine end to end (lexicon, n-gram, packs, 會意 rerank, 常談, English mixing) from the bundle's own Resources,
+      # here on macOS 27; the same command is the first thing to run on the macOS 14 Mac.
+      - name: Selftest on the runner
+        run: '"build/善解（開發版）.app/Contents/MacOS/shanjie" --selftest'
+
+      # ditto keeps the bundle's symlinks, modes and signature; upload-artifact alone does not. install-ime.sh rides along so
+      # the Mac needs no clone.
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/bopomola-macos14"
+          mkdir -p "$OUT"
+          ditto "build/善解（開發版）.app" "$OUT/善解（開發版）.app"
+          cp scripts/install-ime.sh "$OUT/"
+          {
+            echo "commit $(git rev-parse HEAD) ($(git describe --tags --always))"
+            echo "built on $(sw_vers -productName) $(sw_vers -productVersion) ($(sw_vers -buildVersion))"
+            xcodebuild -version | tr '\n' ' '; echo
+            echo "macOS SDK $(xcrun --sdk macosx --show-sdk-version)"
+            swift --version 2>&1 | head -n 1
+            rustc --version
+          } > "$OUT/BUILDINFO.txt"
+          cat "$OUT/BUILDINFO.txt"
+          ditto -c -k --keepParent "$OUT" "$RUNNER_TEMP/bopomola-macos14.zip"
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: bopomola-macos14
+          path: ${{ runner.temp }}/bopomola-macos14.zip
+          if-no-files-found: error
+          retention-days: 14
