@@ -9,7 +9,7 @@ name: macOS 14 port build
 # workflow_dispatch only works when this file is on the fork's default branch; the push trigger is the usual way in.
 on:
   push:
-    branches: [macos14-port]
+    branches: [macos14-port, macos14-port-next]
   workflow_dispatch:
 
 concurrency:
@@ -119,3 +119,11 @@ jobs:
           path: ${{ runner.temp }}/bopomola-macos14.zip
           if-no-files-found: error
           retention-days: 14
+
+      # Upstream's swift job compiles the tests twice, plain and with the timing build (-DSHANJIE_TIMING), against the package's
+      # platform. make bundle compiles neither, so a macOS 15+ API in a test, or in a #if SHANJIE_TIMING block, only shows here.
+      # Last, so the artifact above is uploaded even when one of these fails.
+      - name: Compile the Swift tests at the macOS 14 floor
+        run: swift build --package-path macos --force-resolved-versions --build-tests
+      - name: Compile the Swift tests with the timing build
+        run: swift build --package-path macos --force-resolved-versions --build-tests -Xswiftc -DSHANJIE_TIMING
